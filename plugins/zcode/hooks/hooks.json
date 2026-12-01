@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|ApplyPatch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/ocr_review_gate.py\" mark",
+            "timeoutMs": 10000,
+            "statusMessage": "Recording code edit"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/ocr_review_gate.py\" stop",
+            "timeoutMs": 30000,
+            "statusMessage": "Running code review gate"
+          }
+        ]
+      }
+    ]
+  }
+}

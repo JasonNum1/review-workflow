@@ -1,0 +1,13 @@
+{
+  "name": "ocr-review-pipeline",
+  "description": "OCR-backed code review gate pipeline plugins",
+  "plugins": [
+    {
+      "name": "ocr-review-pipeline",
+      "source": "./zcode",
+      "version": "0.1.0",
+      "description": "Code review gate pipeline backed by the ocr CLI (hooks + ocr-reviewer subagent)",
+      "category": "Developer Tools"
+    }
+  ]
+}

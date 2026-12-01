@@ -1,0 +1,19 @@
+{
+  "name": "ocr-review-pipeline",
+  "version": "0.1.0",
+  "description": "Code review gate pipeline: PostToolUse records code edits, Stop blocks once and dispatches the read-only ocr-reviewer subagent, which reviews the diff with the ocr CLI (ocr review first, delegate mode fallback).",
+  "author": {
+    "name": "jiwenlong"
+  },
+  "license": "MIT",
+  "keywords": [
+    "code-review",
+    "ocr",
+    "hooks",
+    "subagent",
+    "open-code-review"
+  ],
+  "hooks": "./hooks/hooks.json",
+  "agents": "./agents",
+  "commands": "./commands"
+}
