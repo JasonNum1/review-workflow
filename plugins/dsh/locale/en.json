@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "review-workflow",
+    "description": "Collects file change events, marks immutable batches with mark-agent, and dispatches one configured reviewer Agent at turn end. Supports explicit or default reviewer selection and unified result validation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

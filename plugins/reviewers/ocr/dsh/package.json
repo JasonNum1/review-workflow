@@ -1,0 +1,13 @@
+{
+  "name": "review-workflow-ocr-dsh",
+  "version": "0.2.0",
+  "description": "Optional OCR reviewer bundle for review-workflow on DeepSeek Harness",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

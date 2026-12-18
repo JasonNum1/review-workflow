@@ -1,12 +1,19 @@
 {
-  "name": "ocr-review-pipeline",
-  "description": "OCR-backed code review gate pipeline plugins",
+  "name": "review-workflow",
+  "description": "Multi-agent change marking and review workflow plugins",
   "plugins": [
     {
-      "name": "ocr-review-pipeline",
+      "name": "review-workflow",
       "source": "./zcode",
-      "version": "0.1.0",
-      "description": "Code review gate pipeline backed by the ocr CLI (hooks + ocr-reviewer subagent)",
+      "version": "0.2.0",
+      "description": "Core change marking, reviewer routing, and fixed multi-agent workflow",
+      "category": "Developer Tools"
+    },
+    {
+      "name": "ocr-reviewer",
+      "source": "./reviewers/ocr/zcode",
+      "version": "0.2.0",
+      "description": "Optional OCR-backed reviewer Agent for review-workflow",
       "category": "Developer Tools"
     }
   ]

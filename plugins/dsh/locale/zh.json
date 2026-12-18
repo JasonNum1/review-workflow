@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "review-workflow",
+    "description": "收集文件变更事件，通过 mark-agent 生成不可变批次清单，并在回合结束时调度指定的 reviewer Agent。支持显式或默认 reviewer 选择与统一结果校验。",
+    "detail": "docs/DETAIL.md"
+  }
+}

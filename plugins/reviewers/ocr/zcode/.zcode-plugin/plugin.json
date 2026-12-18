@@ -1,0 +1,9 @@
+{
+  "name": "ocr-reviewer",
+  "version": "0.2.0",
+  "description": "Optional OCR-backed reviewer Agent for review-workflow",
+  "author": { "name": "jiwenlong" },
+  "license": "MIT",
+  "keywords": ["review-workflow", "code-review", "ocr"],
+  "agents": "./agents"
+}

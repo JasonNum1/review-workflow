@@ -6,9 +6,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/ocr_review_gate.py\" mark",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/workflow_hook.py\" collect",
             "timeoutMs": 10000,
-            "statusMessage": "Recording code edit"
+            "statusMessage": "Collecting change event"
           }
         ]
       }
@@ -18,9 +18,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/ocr_review_gate.py\" stop",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/workflow_hook.py\" stop",
             "timeoutMs": 30000,
-            "statusMessage": "Running code review gate"
+            "statusMessage": "Coordinating review workflow"
           }
         ]
       }

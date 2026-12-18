@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT
+
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { selectReviewer, validateRegistry, validateResult } from "./contracts.js";
+
+const SCHEMA_VERSION = 1;
+const SESSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function validSession(value) {
+  return typeof value === "string" && SESSION_PATTERN.test(value) ? value : "";
+}
+
+function sessionDir(rootDir, sessionId) {
+  return join(rootDir, sessionId);
+}
+
+function statePath(rootDir, sessionId) {
+  return join(sessionDir(rootDir, sessionId), "state.json");
+}
+
+function activeEventsPath(rootDir, sessionId) {
+  return join(sessionDir(rootDir, sessionId), "events.jsonl");
+}
+
+function runDir(rootDir, sessionId, runId) {
+  return join(sessionDir(rootDir, sessionId), "runs", runId);
+}
+
+function readJson(path, fallback = null) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(temp, path);
+}
+
+export function readState(rootDir, sessionId) {
+  const state = readJson(statePath(rootDir, sessionId), {});
+  return state && typeof state.status === "string" ? state : { status: "idle" };
+}
+
+function activeSize(rootDir, sessionId) {
+  try {
+    return statSync(activeEventsPath(rootDir, sessionId)).size;
+  } catch {
+    return 0;
+  }
+}
+
+export function collectEvent(rootDir, payload) {
+  const sessionId = validSession(payload?.session_id);
+  const cwd = payload?.cwd;
+  const filePath = payload?.file_path;
+  if (!sessionId || typeof cwd !== "string" || !cwd || typeof filePath !== "string" || !filePath) return;
+  mkdirSync(sessionDir(rootDir, sessionId), { recursive: true });
+  const event = {
+    event_id: randomUUID(),
+    session_id: sessionId,
+    cwd,
+    tool: payload.tool ?? "",
+    file_path: filePath,
+  };
+  appendFileSync(activeEventsPath(rootDir, sessionId), `${JSON.stringify(event)}\n`);
+}
+
+function readRegistry(path) {
+  const registry = readJson(path);
+  if (!registry) throw new Error(`reviewer registry not found or invalid: ${path}`);
+  return validateRegistry(registry);
+}
+
+function coordinatorInstruction(request, toolName) {
+  const requestPath = join(dirname(request.mark_file), "request.json");
+  return (
+    "A review-workflow run is ready. Perform these steps in order; do not review the changes yourself. " +
+    `1. Use the \`mark_agent\` tool with only this request path: ${requestPath}. ` +
+    `2. Read ${request['mark_file']}; if marking fails, stop and report the raw error. ` +
+    `3. Use the configured \`${toolName}\` reviewer tool with ${requestPath}, ${request['mark_file']}, ` +
+    `and required output path ${request['result_file']}. Include short business context when available. ` +
+    "The reviewer must produce the unified result file without modifying project files. " +
+    "If the reviewer fails to start, write a failed result with the same run_id and reviewer and a structured error, then report the raw error. " +
+    "4. Present the returned status, summary, and findings. Do not apply fixes or commit automatically. " +
+    "The next turn end validates run_id and reviewer before releasing."
+  );
+}
+
+export function dispatch(deps, data, explicit) {
+  const sessionId = validSession(data?.session_id);
+  const cwd = data?.cwd || "";
+  if (!sessionId) return null;
+  const state = readState(deps.rootDir, sessionId);
+  if (state.status === "awaiting_result") return null;
+  const size = activeSize(deps.rootDir, sessionId);
+  if (state.status === "notice" && state.events_size === size) return null;
+
+  let registry;
+  try {
+    registry = readRegistry(deps.registryPath);
+  } catch (error) {
+    writeJson(statePath(deps.rootDir, sessionId), { status: "notice", events_size: size });
+    return { text: `review-workflow could not select a reviewer: ${error.message}` };
+  }
+  let reviewer;
+  try {
+    reviewer = selectReviewer(registry, explicit);
+  } catch (error) {
+    if (explicit) throw error;
+    writeJson(statePath(deps.rootDir, sessionId), { status: "notice", events_size: size });
+    return { text: `review-workflow could not select a reviewer: ${error.message}` };
+  }
+  if (size === 0) return null;
+
+  const runId = randomUUID();
+  const currentRun = runDir(deps.rootDir, sessionId, runId);
+  mkdirSync(currentRun, { recursive: true });
+  const batchEvents = join(currentRun, "events.jsonl");
+  renameSync(activeEventsPath(deps.rootDir, sessionId), batchEvents);
+  const request = {
+    schema_version: SCHEMA_VERSION,
+    run_id: runId,
+    session_id: sessionId,
+    cwd,
+    reviewer,
+    events_file: batchEvents,
+    mark_file: join(currentRun, "mark.json"),
+    result_file: join(currentRun, "result.json"),
+  };
+  writeJson(join(currentRun, "request.json"), request);
+  writeJson(statePath(deps.rootDir, sessionId), { status: "awaiting_result", run_id: runId, reviewer });
+  return { text: coordinatorInstruction(request, registry.reviewers[reviewer].dsh_tool), request };
+}
+
+function writeFailureResult(request, message) {
+  writeJson(request.result_file, {
+    schema_version: SCHEMA_VERSION,
+    run_id: request.run_id,
+    reviewer: request.reviewer,
+    status: "failed",
+    summary: "Review workflow failed",
+    findings: [],
+    error: { message },
+  });
+}
+
+export function failRun(request, message) {
+  writeFailureResult(request, message || "unknown reviewer failure");
+}
+
+export function complete(deps, data) {
+  const sessionId = validSession(data?.session_id);
+  if (!sessionId) return null;
+  const state = readState(deps.rootDir, sessionId);
+  if (state.status !== "awaiting_result") return null;
+  const currentRun = runDir(deps.rootDir, sessionId, state.run_id);
+  const request = readJson(join(currentRun, "request.json"), {
+    run_id: state.run_id,
+    reviewer: state.reviewer,
+    result_file: join(currentRun, "result.json"),
+  });
+  const result = readJson(request.result_file);
+  let error = null;
+  if (!result) {
+    error = "result is missing or not valid JSON";
+  } else {
+    try {
+      validateResult(result, state.run_id, state.reviewer);
+    } catch (validationError) {
+      error = validationError.message;
+    }
+  }
+  if (error) {
+    writeFailureResult(request, error);
+    writeJson(statePath(deps.rootDir, sessionId), { status: "idle", last_run_id: state.run_id, last_status: "failed" });
+    return { text: `review-workflow could not accept the reviewer result: ${error}. Report this failure and do not retry automatically.` };
+  }
+  writeJson(statePath(deps.rootDir, sessionId), {
+    status: "idle",
+    last_run_id: state.run_id,
+    last_status: result.status,
+  });
+  return null;
+}
+
+export function runStop(deps, data) {
+  const sessionId = validSession(data?.session_id);
+  if (!sessionId) return null;
+  return readState(deps.rootDir, sessionId).status === "awaiting_result"
+    ? complete(deps, data)
+    : dispatch(deps, data);
+}
+
+export function requestExists(deps, sessionId) {
+  return existsSync(statePath(deps.rootDir, sessionId));
+}

@@ -1,108 +1,129 @@
-# ocr-review-pipeline
+# review-workflow
 
-A code review gate pipeline plugin: it watches your coding session, and when
-the session stops after modifying code, it dispatches a read-only review
-subagent whose review engine is the [ocr](https://github.com/alibaba/open-code-review)
-CLI — `ocr review` first, with an automatic `ocr delegate` fallback when no
-OCR-side LLM is configured.
+`review-workflow` is a multi-agent change marking and review workflow for ZCode and DeepSeek Harness. It separates deterministic file marking from external review frameworks.
 
-This repository currently ships the ZCode adapter (`plugins/zcode`). The
-layout leaves room for additional agent hosts (e.g. DSH) under `plugins/`.
+## Architecture
 
-## How it works
-
-```text
-Edit/Write/ApplyPatch hits a code file extension
-  └─ PostToolUse hook (ocr_review_gate.py mark)
-       → writes a per-session dirty marker + records the changed file
-Stop
-  └─ Stop hook (ocr_review_gate.py stop)
-       → nothing dirty / already reviewed        → let the session stop
-       → stop_hook_active (review already ran)   → flip to reviewed, release
-       → changed files all outside git repos     → release permanently
-       → ocr CLI missing                         → block once with install instructions
-       → otherwise                               → block once with review instructions
-Main session (on block)
-  └─ dispatches the ocr-reviewer subagent (read-only: Bash + Read)
-       ├─ primary:  ocr review --audience agent --format json --output <file> -b "<context>"
-       └─ fallback: ocr delegate preview/rule + host-model review (engine: delegate)
-  └─ fixes critical/high immediately, medium when safe; never auto-commits
-Next Stop → reviewed → release
+```mermaid
+flowchart LR
+    A[File edit] --> B[Lightweight Hook]
+    B --> C[events.jsonl]
+    C --> D[Turn end]
+    D --> E[Main Agent coordinator]
+    E --> F[mark-agent]
+    F --> G[mark.json]
+    G --> H{Reviewer routing}
+    H --> I[Default or explicit reviewer Agent]
+    I --> J[External review framework]
+    J --> K[Unified result.json]
+    K --> E
 ```
 
-The gate script is fail-open: any internal error exits 0 and never blocks
-your session. Markers live under `$TMPDIR/ocr-review-pipeline-hook/`, one per
-session id, so concurrent sessions never interfere.
+- The core owns event collection, batch state, reviewer routing, and result validation.
+- `mark-agent` performs deterministic path handling, deduplication, and Git root discovery.
+- Each external framework has an independent reviewer integration.
+- The main Agent coordinates agents; nested agent dispatch is not required.
 
-## Components
+## Data flow
 
-| Component | Path | Purpose |
-|---|---|---|
-| PostToolUse hook | `plugins/zcode/hooks/hooks.json` | Records code edits (extension whitelist; docs like .md/.json do not trigger) |
-| Stop hook | `plugins/zcode/hooks/ocr_review_gate.py` | Locates the owning git repo(s) and blocks once with dispatch instructions |
-| Subagent | `plugins/zcode/agents/ocr-reviewer.md` | Read-only reviewer driving the ocr CLI; returns a severity-grouped report |
-| Command | `plugins/zcode/commands/review.md` | Manual `/review` trigger (workspace, range, or single commit) |
+```mermaid
+sequenceDiagram
+    participant Hook as Host Hook
+    participant Store as Session Store
+    participant Main as Main Agent
+    participant Mark as mark-agent
+    participant Reviewer as Reviewer Agent
+
+    Hook->>Store: Append change events
+    Hook->>Store: Freeze batch and write request.json
+    Main->>Mark: request.json
+    Mark->>Store: mark.json
+    Main->>Reviewer: request + mark + business context
+    Reviewer->>Store: result.json
+    Main->>Store: Validate run_id and reviewer
+    Main-->>Main: Present unified report
+```
+
+Each run lives under `$TMPDIR/review-workflow/<session_id>/runs/<run_id>/`. New edits after dispatch are kept for a separate batch, so an older result can never complete a newer run.
+
+## Repository layout
+
+| Path | Responsibility |
+|---|---|
+| `contracts/` | Shared schemas for `mark.json`, `result.json`, and reviewer registry |
+| `plugins/zcode/` | ZCode hooks, deterministic mark tool, `mark-agent`, and `/review` |
+| `plugins/dsh/` | DeepSeek Harness workflow, mark tool, and `mark_agent` |
+| `plugins/reviewers/` | Independent external-framework integrations |
+| `tests/` | Core contract, ZCode, and end-to-end fake-reviewer tests |
 
 ## Requirements
 
-- ZCode (hooks + subagents support)
-- Git and python3
-- The ocr CLI: `npm i -g @alibaba-group/open-code-review`
-- Optional but recommended: an OCR LLM provider (`ocr config provider`,
-  verify with `ocr llm test`). Without one, the reviewer automatically falls
-  back to ocr delegate mode and performs the review with the subagent's own
-  model — the gate still works with zero extra configuration.
+- ZCode or DeepSeek Harness
+- Git
+- Python 3 for the ZCode adapter; Node.js 22+ for DSH and JavaScript integrations
+- At least one installed reviewer integration for automatic review
 
-## Install (ZCode)
+## Configure reviewers
 
-1. Open **Plugin Marketplace → Add → Add Plugin Marketplace** and paste this
-   repository's `plugins/` directory (it contains `marketplace.json`).
-2. Under **Personal**, find **ocr-review-pipeline** and click **Install**.
-3. Start a new session (hooks only apply to sessions started after install).
+Create `~/.config/review-workflow/config.json` (or set `REVIEW_WORKFLOW_CONFIG`):
 
-To disable the gate, toggle the plugin off under **Settings → Plugins**.
+```json
+{
+  "default_reviewer": "example",
+  "reviewers": {
+    "example": {
+      "zcode_agent": "example-reviewer",
+      "dsh_tool": "example_reviewer"
+    }
+  }
+}
+```
+
+Routing order:
+
+1. Reviewer explicitly supplied to `/review [reviewer]`.
+2. `default_reviewer`.
+3. The sole registered reviewer.
+4. Otherwise, a configuration error; the workflow never chooses arbitrarily.
+
+Registry entries describe only host dispatch targets. Framework commands and prompts belong to the integration.
+
+## Install
+
+### ZCode
+
+Add this repository's `plugins/` directory as a plugin marketplace, then install `review-workflow` and the reviewer integration you want. Start a new session after installation.
+
+### DeepSeek Harness
+
+Install `plugins/dsh/` as a bundle. Install reviewer bundles separately. See `plugins/dsh/README.md`.
+
+### Optional OCR integration
+
+`plugins/reviewers/ocr/` contains the OCR reviewer Agent, DSH preset, adapter, and installation notes. The core does not import it.
 
 ## Usage
 
-- **Automatic**: just code. After a session that modified code files, the
-  gate blocks once and the review runs; findings are fixed or reported before
-  the session is allowed to stop.
-- **Manual**: run `/ocr-review-pipeline:review` (or ask for a review) to
-  review workspace changes, `--from/--to` a branch range, or `--commit` a
-  single commit on demand.
+- **Automatic:** edit files normally. At turn end, the workflow marks the batch, invokes the default/sole reviewer, and presents the unified result.
+- **Manual:** run `/review` or `/review <reviewer>`.
+- **No automatic fixes:** the workflow presents findings and errors; it does not modify files or commit.
 
-## Failure modes
+## Failure behavior
 
-| Situation | Behavior |
-|---|---|
-| Changes outside any git repo | Released permanently, no review |
-| Multi-repo workspace | Every owning repo root is reviewed, diff base per repo |
-| ocr CLI missing | One-time block with the install command, then released |
-| OCR LLM not configured / unreachable | Automatic delegate-mode fallback (`engine: delegate`) |
-| Reviewer subagent fails to start | Raw error reported; no silent agent substitution |
-| Hook script malfunction | Fail-open (exit 0); your session is never blocked by the gate itself |
+- Missing/mismatched result: one failure notice, then release.
+- Reviewer start failure: record the raw error through the workflow failure path.
+- Multiple reviewers without a default: configuration notice, no arbitrary selection.
+- Collector malfunction: fail-open and log without blocking the host.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+cd plugins/dsh && npm test
+cd ../reviewers/ocr && npm test
 ```
 
-The gate script's host-tunable constants (marker dir, agent name, reason
-templates) are grouped at the top of `ocr_review_gate.py` so new hosts are a
-single-spot adaptation.
-
-## Versioning
-
-Bump `version` in both `plugins/zcode/.zcode-plugin/plugin.json` and
-`plugins/marketplace.json` (they must stay in sync — ZCode uses the
-marketplace version to detect updates), then use the marketplace **Refresh**
-action and the plugin's **Update** button in the UI.
-
-## Roadmap
-
-- DSH adapter under `plugins/dsh/` (reusing the same gate state machine)
-- Optional severity gate (block on critical findings only)
+See `contracts/README.md` for data contracts and `plugins/reviewers/` for integration boundaries.
 
 ## License
 

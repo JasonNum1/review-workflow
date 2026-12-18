@@ -1,0 +1,35 @@
+{
+  "name": "review-workflow-dsh",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness adapter for the review-workflow multi-agent marking and review pipeline",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./contracts.js": "./contracts.js",
+    "./mark_tool.js": "./mark_tool.js",
+    "./workflow.js": "./workflow.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "contracts.js",
+    "mark_tool.js",
+    "workflow.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,13 +1,10 @@
 ---
-description: Run an OCR-backed code review of the current changes on demand (workspace, branch range, or single commit).
+description: Run one configured review-workflow reviewer on the current session changes.
 ---
 
-Invoke the ocr-reviewer subagent to review code changes with the ocr CLI, then present the report and offer to apply fixes.
+Invoke one configured reviewer through review-workflow. Optional argument: `<reviewer>`; when omitted, use the configured default or the sole registered reviewer.
 
-## Workflow
-
-1. Summarize the business context of the change (what and why) in one or two sentences.
-2. Determine the review scope from the user's request: default workspace changes; `--from/--to` for a branch range; `--commit <hash>` for a single commit.
-3. Dispatch the review subagent with the Agent tool: subagent_type MUST be `ocr-reviewer` (never general-purpose). Pass: repository root(s), the diff base, the background summary, and an absolute output file path outside the repository (for example `$TMPDIR/ocr-review-<timestamp>.json`).
-4. Present the returned report grouped by severity. Ask the user before applying fixes unless they explicitly requested review-and-fix.
-5. Fix critical and high findings immediately after confirmation; medium findings when the fix is safe and well-defined; skip low-severity items. Never commit automatically.
+1. Run `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/workflow_hook.py" dispatch` with a JSON payload containing the current `session_id`, `cwd`, and, when supplied, the explicit `reviewer`.
+2. Follow the returned coordinator instruction in order: mark-agent, the selected reviewer, then result presentation.
+3. Do not select a different reviewer if the named reviewer is unknown or fails. Report the raw error.
+4. Present the unified result and do not modify files or commit automatically.
