@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import { apply, createFollowupMessage, handleTurnStopping } from "../index.js";
+import { apply, createFollowupMessage, handleMark, handleTurnStopping } from "../index.js";
 import { markRequest } from "../mark_tool.js";
 import {
   collectEvent,
@@ -81,6 +81,9 @@ test("default dispatch runs mark then fake reviewer and completes once", async (
   assert.equal(output.request.reviewer, "alpha");
   assert.match(output.text, /mark_agent/);
   assert.match(output.text, /alpha_tool/);
+  assert.match(output.text, /mark_tool\.js/);
+  assert.match(output.text, /mark\.files/);
+  assert.match(output.text, /mark\.repositories/);
   const mark = JSON.parse(readFileSync(await markRequest(output.request), "utf8"));
   assert.equal(mark.files.length, 2);
   fakeAgentResult(output.request);
@@ -155,6 +158,68 @@ test("new events during review form an isolated next batch", async () => {
   assert.notEqual(second.request.run_id, first.request.run_id);
   const mark = JSON.parse(readFileSync(await markRequest(second.request), "utf8"));
   assert.deepEqual(mark.files, [join(realpathSync(workspace), "src/new.py")]);
+});
+
+test("notice recovers on config fix and explicit retry", () => {
+  writeConfig({
+    reviewers: {
+      alpha: { zcode_agent: "alpha-agent", dsh_tool: "alpha_tool" },
+      beta: { zcode_agent: "beta-agent", dsh_tool: "beta_tool" },
+    },
+  });
+  collect("src/a.py", "config-fix");
+  assert.match(dispatch(deps(), { session_id: "config-fix", cwd: workspace }).text, /default_reviewer/);
+  writeConfig({
+    default_reviewer: "alpha",
+    reviewers: {
+      alpha: { zcode_agent: "alpha-agent", dsh_tool: "alpha_tool" },
+      beta: { zcode_agent: "beta-agent", dsh_tool: "beta_tool" },
+    },
+  });
+  assert.equal(dispatch(deps(), { session_id: "config-fix", cwd: workspace }).request.reviewer, "alpha");
+
+  writeConfig({
+    default_reviewer: "alpha",
+    reviewers: {
+      alpha: { zcode_agent: "alpha-agent", dsh_tool: "alpha_tool" },
+      beta: { zcode_agent: "beta-agent", dsh_tool: "beta_tool" },
+    },
+  });
+  collect("src/a.py", "retry");
+  assert.throws(() => dispatch(deps(), { session_id: "retry", cwd: workspace }, "missing"), /unknown reviewer/);
+  assert.equal(dispatch(deps(), { session_id: "retry", cwd: workspace }, "beta").request.reviewer, "beta");
+});
+
+test("malformed request fails closed to idle", () => {
+  collect();
+  const output = dispatch(deps(), { session_id: "sess-1", cwd: workspace });
+  writeFileSync(join(rootDir, "sess-1", "runs", output.request.run_id, "request.json"), "{broken");
+  const completed = complete(deps(), { session_id: "sess-1" });
+  assert.match(completed.text, /request|result/);
+  assert.equal(readState(rootDir, "sess-1").status, "idle");
+});
+
+test("turn-stopping waits for pending mark collection", async () => {
+  let releaseCwd;
+  const cwdReady = new Promise((resolve) => { releaseCwd = resolve; });
+  const currentDeps = deps();
+  currentDeps.pendingMarks = new Map();
+  currentDeps.cwdOf = async (currentAgent) => currentAgent === markAgent ? cwdReady : workspace;
+  const markAgent = { id: "sess-1" };
+  const markPromise = handleMark(
+    currentDeps,
+    { name: "write", arguments: { file_path: "src/a.py" }, agent: markAgent },
+    { isError: false },
+  );
+  currentDeps.pendingMarks.set("sess-1", markPromise);
+  const currentAgent = agent();
+  currentAgent.followup = (message) => currentAgent.followups.push(message);
+  const stopping = handleTurnStopping(currentDeps, currentAgent);
+  await Promise.resolve();
+  assert.equal(currentAgent.followups.length, 0);
+  releaseCwd(workspace);
+  await Promise.all([markPromise, stopping]);
+  assert.equal(currentAgent.followups.length, 1);
 });
 
 test("turn-stopping follow-up and command wiring stay generic", async () => {

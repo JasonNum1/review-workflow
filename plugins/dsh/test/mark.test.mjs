@@ -14,6 +14,7 @@ import {
   markRequest,
 } from "../mark_tool.js";
 import { collectEvent } from "../workflow.js";
+import { handleMark } from "../index.js";
 
 let tmp;
 let workspace;
@@ -95,6 +96,34 @@ test("collectEvent records raw events and keeps sessions isolated", () => {
   assert.equal(first.length, 1);
   assert.equal(second.length, 1);
   assert.equal(JSON.parse(first[0]).file_path, "src/a.py");
+});
+
+test("apply_patch collects every touched path", async () => {
+  const exec = {
+    name: "apply_patch",
+    agent: { id: "sess-1" },
+    arguments: {
+      input: [
+        "*** Begin Patch",
+        "*** Add File: src/a.py",
+        "*** Update File: src/b.py",
+        "*** Move to: src/c.py",
+        "*** Delete File: src/d.py",
+        "*** End Patch",
+      ].join("\n"),
+    },
+  };
+  const result = { isError: false, meta: { diffs: [{ path: "src/meta.py" }] } };
+  await handleMark(
+    { rootDir: join(tmp, "state"), cwdOf: async () => workspace },
+    exec,
+    result,
+  );
+  const events = readFileSync(join(tmp, "state", "sess-1", "events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).file_path);
+  assert.deepEqual(events, ["src/meta.py", "src/a.py", "src/b.py", "src/c.py", "src/d.py"]);
 });
 
 test("path helpers and bounded mapPool preserve behavior", async () => {

@@ -2,14 +2,14 @@
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { validateMark, validateResult } from "../../dsh/contracts.js";
 
 const execFileAsync = promisify(execFile);
-const OCR_TIMEOUT_MS = 600_000;
+const OCR_TIMEOUT_MS = 3_600_000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 function writeJson(path, value) {
@@ -31,13 +31,15 @@ function failedResult(request, message) {
   };
 }
 
+const SEVERITIES = new Set(["critical", "high", "medium", "low"]);
+
 function normalizeFinding(item) {
   const path = item.path ?? item.file ?? item.filePath;
-  const line = item.line ?? item.startLine ?? item.lineNumber;
-  const message = item.message ?? item.description ?? item.title;
-  const suggestion = item.suggestion ?? item.recommendation ?? item.fix ?? message;
+  const line = item.start_line ?? item.line ?? item.startLine ?? item.lineNumber;
+  const message = item.content ?? item.message ?? item.description ?? item.title;
+  const suggestion = item.suggestion_code ?? item.suggestion ?? item.recommendation ?? item.fix ?? message;
   const severity = String(item.severity ?? "medium").toLowerCase();
-  if (typeof path !== "string" || !Number.isInteger(line) || line < 1 || typeof message !== "string" || typeof suggestion !== "string") {
+  if (!SEVERITIES.has(severity) || typeof path !== "string" || !Number.isInteger(line) || line < 1 || typeof message !== "string" || typeof suggestion !== "string") {
     throw new Error("OCR output contains an unrecognized finding");
   }
   return { severity, path, line, message, suggestion };
@@ -49,7 +51,7 @@ function normalizeOutput(raw, request, mark) {
     throw new Error("OCR output must be a JSON object");
   }
   const summary = typeof data.summary === "string" ? data.summary : `OCR review completed for ${mark.files.length} file(s)`;
-  const rawFindings = data.findings ?? data.issues ?? data.results ?? [];
+  const rawFindings = data.comments ?? data.findings ?? data.issues ?? data.results ?? [];
   if (!Array.isArray(rawFindings)) throw new Error("OCR output findings must be an array");
   return {
     schema_version: 1,
@@ -92,6 +94,7 @@ export async function runOcrReview(request, mark, background = "", options = {})
   let rawOutput = "";
   for (const [index, repository] of mark.repositories.entries()) {
     const candidate = join(runDirectory, `raw-ocr-${index}.json`);
+    rmSync(candidate, { force: true });
     try {
       await run(
         "ocr",
@@ -118,7 +121,13 @@ export async function runOcrReview(request, mark, background = "", options = {})
     findings,
     raw_output: rawOutput,
   };
-  validateResult(result, request.run_id, request.reviewer);
+  try {
+    validateResult(result, request.run_id, request.reviewer);
+  } catch (error) {
+    const failed = failedResult(request, `OCR result validation failed: ${error.message}`);
+    writeJson(request.result_file, failed);
+    return failed;
+  }
   writeJson(request.result_file, result);
   return result;
 }

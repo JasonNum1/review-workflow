@@ -3,16 +3,35 @@
 
 import { randomUUID } from "node:crypto";
 import { tmpdir, homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 import { collectEvent, dispatch, runStop } from "./workflow.js";
 
 const MUTATION_TOOLS = new Set(["write", "edit", "apply_patch", "str_replace_editor"]);
+const PATCH_HEADER_PATTERN = /^\*\*\* (?:Add File|Update File|Move to|Delete File):\s*(.+)$/gm;
 
 function firstStringField(record, keys) {
   for (const key of keys) {
     if (typeof record[key] === "string" && record[key]) return record[key];
   }
   return "";
+}
+
+function patchPaths(exec, result) {
+  const paths = [];
+  const append = (value) => {
+    if (typeof value === "string" && value.trim()) paths.push(value.trim());
+  };
+  if (Array.isArray(result?.meta?.diffs)) {
+    for (const diff of result.meta.diffs) append(diff?.path ?? diff?.file_path);
+  }
+  if (Array.isArray(result?.meta?.affectedPaths)) {
+    for (const path of result.meta.affectedPaths) append(path);
+  }
+  const input = exec?.arguments?.input;
+  if (typeof input === "string") {
+    for (const match of input.matchAll(PATCH_HEADER_PATTERN)) append(match[1]);
+  }
+  return [...new Set(paths)];
 }
 
 export function createFollowupMessage(text) {
@@ -28,10 +47,16 @@ export async function handleMark(deps, exec, result) {
   if (!result || result.isError || !exec || !MUTATION_TOOLS.has(exec.name)) return;
   const agent = exec.agent;
   if (!agent?.id) return;
-  const filePath = firstStringField(exec.arguments ?? {}, ["file_path", "path"]);
-  if (!filePath) return;
   const cwd = await deps.cwdOf(agent);
   if (!cwd) return;
+  if (exec.name === "apply_patch") {
+    for (const filePath of patchPaths(exec, result)) {
+      collectEvent(deps.rootDir, { session_id: agent.id, cwd, file_path: filePath, tool: exec.name });
+    }
+    return;
+  }
+  const filePath = firstStringField(exec.arguments ?? {}, ["file_path", "path"]);
+  if (!filePath) return;
   collectEvent(deps.rootDir, {
     session_id: agent.id,
     cwd,
@@ -45,6 +70,8 @@ export async function handleTurnStopping(deps, agent) {
   if (!sessionId || deps.inflight.has(sessionId)) return;
   deps.inflight.add(sessionId);
   try {
+    const pending = deps.pendingMarks?.get(sessionId);
+    if (pending) await pending;
     const cwd = await deps.cwdOf(agent);
     const output = runStop(deps, { session_id: sessionId, cwd });
     if (output?.text) await Promise.resolve(agent.followup(createFollowupMessage(output.text)));
@@ -61,6 +88,7 @@ export function apply(ctx) {
     rootDir: join(tmpdir(), "review-workflow"),
     registryPath: process.env.REVIEW_WORKFLOW_CONFIG || join(homedir(), ".config", "review-workflow", "config.json"),
     inflight: new Set(),
+    pendingMarks: new Map(),
     cwdOf: async (agent) => {
       try {
         const workingDirectory = ctx.get("workingDirectory");
@@ -74,9 +102,16 @@ export function apply(ctx) {
   };
 
   ctx.on("tools/result", (exec, result) => {
-    handleMark(deps, exec, result).catch((error) => {
+    const sessionId = exec?.agent?.id;
+    const task = handleMark(deps, exec, result).catch((error) => {
       ctx.logger.warn(`review-workflow: mark failed: ${error}`);
     });
+    if (sessionId) {
+      deps.pendingMarks.set(sessionId, task);
+      task.finally(() => {
+        if (deps.pendingMarks.get(sessionId) === task) deps.pendingMarks.delete(sessionId);
+      });
+    }
   });
 
   ctx.on("agent/turn-stopping", async (event) => {
@@ -97,6 +132,8 @@ export function apply(ctx) {
           const agent = context?.agent;
           const sessionId = agent?.id;
           if (!sessionId) return { kind: "error", text: "No active session." };
+          const pending = deps.pendingMarks.get(sessionId);
+          if (pending) await pending;
           const cwd = await deps.cwdOf(agent);
           const explicit = String(context?.rawInput ?? "").trim() || undefined;
           const output = dispatch(deps, { session_id: sessionId, cwd }, explicit);

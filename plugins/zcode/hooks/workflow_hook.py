@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 """ZCode hook for review-workflow event collection and run coordination."""
 
+import argparse
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -50,6 +54,17 @@ def run_dir(session_id, run_id):
     return os.path.join(session_dir(session_id), "runs", run_id)
 
 
+@contextlib.contextmanager
+def session_lock(session_id):
+    os.makedirs(session_dir(session_id), exist_ok=True)
+    with open(os.path.join(session_dir(session_id), "lock"), "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def read_json(path, default=None):
     try:
         with open(path, encoding="utf-8") as handle:
@@ -86,6 +101,15 @@ def config_path():
     )
 
 
+def config_hash():
+    try:
+        with open(config_path(), "rb") as handle:
+            content = handle.read()
+    except OSError:
+        content = b""
+    return hashlib.sha256(content).hexdigest()
+
+
 def read_registry():
     registry = read_json(config_path())
     if registry is None:
@@ -109,22 +133,24 @@ def collect(data):
         "tool": get_field(data, "tool_name", "toolName") or "",
         "file_path": file_path,
     }
-    os.makedirs(session_dir(session_id), exist_ok=True)
-    with open(events_path(session_id), "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+    with session_lock(session_id):
+        with open(events_path(session_id), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
 def coordinator_reason(request, agent_name):
     request_path = os.path.join(os.path.dirname(request["mark_file"]), "request.json")
+    hook_path = os.path.abspath(__file__)
     return (
         "A review-workflow run is ready. Perform these steps in order; do not review the changes yourself. "
         "1. Dispatch the deterministic marking agent with the Agent tool: subagent_type=\"mark-agent\". "
         f"Pass only this request path: {request_path}. "
         f"2. Read the resulting manifest: {request['mark_file']}. If marking fails, stop and report the raw error. "
-        f"3. Dispatch the configured reviewer with the Agent tool: subagent_type=\"{agent_name}\". "
+        "If mark.files or mark.repositories is empty, report that no reviewable code changes were marked and stop without dispatching the reviewer. "
+        f"3. Otherwise, dispatch the configured reviewer with the Agent tool: subagent_type=\"{agent_name}\". "
         f"Pass {request_path}, {request['mark_file']}, and the required output path {request['result_file']}. "
         "Include a short business context when available. The reviewer must produce the unified result file and must not modify project files. "
-        f"4. If the reviewer fails to start, run python3 \"${{CLAUDE_PLUGIN_ROOT}}/hooks/workflow_hook.py\" fail "
+        f"4. If the reviewer fails to start, run python3 \"{hook_path}\" fail "
         f"--request \"{request_path}\" --message \"<raw error>\", then report the error. "
         "5. Present the returned status, summary, and findings. Do not apply fixes or commit automatically. "
         "The next stop validates run_id and reviewer before releasing the session."
@@ -133,46 +159,58 @@ def coordinator_reason(request, agent_name):
 
 def dispatch(data, explicit=None):
     session_id = get_session_id(data)
-    cwd = data.get("cwd") or os.getcwd()
     if not session_id:
         return None
-    state = read_state(session_id)
-    if state["status"] == "awaiting_result":
-        return None
-    size = active_events_size(session_id)
-    if state["status"] == "notice" and state.get("events_size") == size:
-        return None
-    try:
-        registry = read_registry()
-        reviewer = select_reviewer(registry, explicit)
-    except Exception as error:
-        write_json(state_path(session_id), {"status": "notice", "events_size": size})
-        return {"decision": "block", "reason": f"review-workflow could not select a reviewer: {error}"}
-    if size == 0:
-        return None
+    with session_lock(session_id):
+        state = read_state(session_id)
+        if state["status"] == "awaiting_result":
+            return None
+        cwd = data.get("cwd") or os.getcwd()
+        size = active_events_size(session_id)
+        fingerprint = config_hash()
+        if (
+            not explicit
+            and state["status"] == "notice"
+            and state.get("events_size") == size
+            and state.get("config_hash") == fingerprint
+        ):
+            return None
+        try:
+            registry = read_registry()
+            reviewer = select_reviewer(registry, explicit)
+        except Exception as error:
+            if explicit:
+                return {"decision": "block", "reason": f"review-workflow could not select a reviewer: {error}"}
+            write_json(
+                state_path(session_id),
+                {"status": "notice", "events_size": size, "config_hash": fingerprint},
+            )
+            return {"decision": "block", "reason": f"review-workflow could not select a reviewer: {error}"}
+        if size == 0:
+            return None
 
-    run_id = uuid.uuid4().hex
-    current_run = run_dir(session_id, run_id)
-    os.makedirs(current_run, exist_ok=True)
-    batch_events = os.path.join(current_run, "events.jsonl")
-    os.replace(events_path(session_id), batch_events)
-    request = {
-        "schema_version": SCHEMA_VERSION,
-        "run_id": run_id,
-        "session_id": session_id,
-        "cwd": cwd,
-        "reviewer": reviewer,
-        "events_file": batch_events,
-        "mark_file": os.path.join(current_run, "mark.json"),
-        "result_file": os.path.join(current_run, "result.json"),
-    }
-    write_json(os.path.join(current_run, "request.json"), request)
-    write_json(
-        state_path(session_id),
-        {"status": "awaiting_result", "run_id": run_id, "reviewer": reviewer},
-    )
-    agent_name = registry["reviewers"][reviewer]["zcode_agent"]
-    return {"decision": "block", "reason": coordinator_reason(request, agent_name)}
+        run_id = uuid.uuid4().hex
+        current_run = run_dir(session_id, run_id)
+        os.makedirs(current_run, exist_ok=True)
+        batch_events = os.path.join(current_run, "events.jsonl")
+        os.replace(events_path(session_id), batch_events)
+        request = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "session_id": session_id,
+            "cwd": cwd,
+            "reviewer": reviewer,
+            "events_file": batch_events,
+            "mark_file": os.path.join(current_run, "mark.json"),
+            "result_file": os.path.join(current_run, "result.json"),
+        }
+        write_json(os.path.join(current_run, "request.json"), request)
+        write_json(
+            state_path(session_id),
+            {"status": "awaiting_result", "run_id": run_id, "reviewer": reviewer},
+        )
+        agent_name = registry["reviewers"][reviewer]["zcode_agent"]
+        return {"decision": "block", "reason": coordinator_reason(request, agent_name)}
 
 
 def write_failure_result(request, message):
@@ -192,47 +230,65 @@ def fail_run(request_path, message):
     request = read_json(request_path)
     if not isinstance(request, dict) or not request.get("run_id"):
         raise ValueError("invalid review-workflow request")
-    write_failure_result(request, message or "unknown reviewer failure")
+    session_id = get_session_id(request)
+    if session_id:
+        with session_lock(session_id):
+            write_failure_result(request, message or "unknown reviewer failure")
+    else:
+        write_failure_result(request, message or "unknown reviewer failure")
 
 
 def complete(data):
     session_id = get_session_id(data)
     if not session_id:
         return None
-    state = read_state(session_id)
-    if state["status"] != "awaiting_result":
-        return None
-    request = read_json(os.path.join(run_dir(session_id, state["run_id"]), "request.json"))
-    if not isinstance(request, dict):
-        request = {
+    with session_lock(session_id):
+        state = read_state(session_id)
+        if state["status"] != "awaiting_result":
+            return None
+        current_run = run_dir(session_id, state["run_id"])
+        fallback = {
             "run_id": state["run_id"],
             "reviewer": state["reviewer"],
-            "result_file": os.path.join(run_dir(session_id, state["run_id"]), "result.json"),
+            "result_file": os.path.join(current_run, "result.json"),
         }
-    error = None
-    result = read_json(request["result_file"])
-    if result is None:
-        error = "result is missing or not valid JSON"
-    else:
-        try:
-            validate_result(result, state["run_id"], state["reviewer"])
-        except Exception as validation_error:
-            error = str(validation_error)
-    if error:
-        write_failure_result(request, error)
+        request = read_json(os.path.join(current_run, "request.json"))
+        valid_request = (
+            isinstance(request, dict)
+            and request.get("run_id") == state["run_id"]
+            and request.get("reviewer") == state["reviewer"]
+            and isinstance(request.get("result_file"), str)
+            and bool(request["result_file"])
+        )
+        if not valid_request:
+            request = fallback
+            error = "request is missing or invalid"
+            result = None
+        else:
+            result = read_json(request["result_file"])
+            error = None
+            if result is None:
+                error = "result is missing or not valid JSON"
+            else:
+                try:
+                    validate_result(result, state["run_id"], state["reviewer"])
+                except Exception as validation_error:
+                    error = str(validation_error)
+        if error:
+            write_failure_result(request, error)
+            write_json(
+                state_path(session_id),
+                {"status": "idle", "last_run_id": state["run_id"], "last_status": "failed"},
+            )
+            return {
+                "decision": "block",
+                "reason": f"review-workflow could not accept the reviewer result: {error}. Report this failure and do not retry automatically.",
+            }
         write_json(
             state_path(session_id),
-            {"status": "idle", "last_run_id": state["run_id"], "last_status": "failed"},
+            {"status": "idle", "last_run_id": state["run_id"], "last_status": result["status"]},
         )
-        return {
-            "decision": "block",
-            "reason": f"review-workflow could not accept the reviewer result: {error}. Report this failure and do not retry automatically.",
-        }
-    write_json(
-        state_path(session_id),
-        {"status": "idle", "last_run_id": state["run_id"], "last_status": result["status"]},
-    )
-    return None
+        return None
 
 
 def run_stop(data):
@@ -246,7 +302,7 @@ def run_stop(data):
 
 def main():
     try:
-        parser = __import__("argparse").ArgumentParser()
+        parser = argparse.ArgumentParser()
         parser.add_argument("mode", choices=["collect", "stop", "dispatch", "complete", "fail"])
         parser.add_argument("--request")
         parser.add_argument("--message")

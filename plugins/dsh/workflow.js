@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { selectReviewer, validateRegistry, validateResult } from "./contracts.js";
 
 const SCHEMA_VERSION = 1;
 const SESSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const MARK_TOOL_PATH = fileURLToPath(new URL("./mark_tool.js", import.meta.url));
 
 function validSession(value) {
   return typeof value === "string" && SESSION_PATTERN.test(value) ? value : "";
@@ -56,6 +58,14 @@ function activeSize(rootDir, sessionId) {
   }
 }
 
+function configHash(path) {
+  try {
+    return createHash("sha256").update(readFileSync(path)).digest("hex");
+  } catch {
+    return createHash("sha256").update("").digest("hex");
+  }
+}
+
 export function collectEvent(rootDir, payload) {
   const sessionId = validSession(payload?.session_id);
   const cwd = payload?.cwd;
@@ -78,14 +88,17 @@ function readRegistry(path) {
   return validateRegistry(registry);
 }
 
-function coordinatorInstruction(request, toolName) {
+function coordinatorInstruction(request, reviewerConfig) {
   const requestPath = join(dirname(request.mark_file), "request.json");
+  const reviewerInstruction = reviewerConfig.dsh_adapter
+    ? `Run node "${reviewerConfig.dsh_adapter}" --request "${requestPath}" --mark "${request.mark_file}" --background "<business context>" via the configured \`${reviewerConfig.dsh_tool}\` reviewer.`
+    : `Use the configured \`${reviewerConfig.dsh_tool}\` reviewer tool with ${requestPath}, ${request.mark_file}, and required output path ${request.result_file}.`;
   return (
     "A review-workflow run is ready. Perform these steps in order; do not review the changes yourself. " +
-    `1. Use the \`mark_agent\` tool with only this request path: ${requestPath}. ` +
+    `1. Run node "${MARK_TOOL_PATH}" --request "${requestPath}" (or use the \`mark_agent\` tool with only that request path). ` +
     `2. Read ${request['mark_file']}; if marking fails, stop and report the raw error. ` +
-    `3. Use the configured \`${toolName}\` reviewer tool with ${requestPath}, ${request['mark_file']}, ` +
-    `and required output path ${request['result_file']}. Include short business context when available. ` +
+    "If mark.files or mark.repositories is empty, report that no reviewable code changes were marked and stop without dispatching the reviewer. " +
+    `3. Otherwise, ${reviewerInstruction} Include short business context when available. ` +
     "The reviewer must produce the unified result file without modifying project files. " +
     "If the reviewer fails to start, write a failed result with the same run_id and reviewer and a structured error, then report the raw error. " +
     "4. Present the returned status, summary, and findings. Do not apply fixes or commit automatically. " +
@@ -100,13 +113,17 @@ export function dispatch(deps, data, explicit) {
   const state = readState(deps.rootDir, sessionId);
   if (state.status === "awaiting_result") return null;
   const size = activeSize(deps.rootDir, sessionId);
-  if (state.status === "notice" && state.events_size === size) return null;
+  const fingerprint = configHash(deps.registryPath);
+  if (!explicit && state.status === "notice" && state.events_size === size && state.config_hash === fingerprint) {
+    return null;
+  }
 
   let registry;
   try {
     registry = readRegistry(deps.registryPath);
   } catch (error) {
-    writeJson(statePath(deps.rootDir, sessionId), { status: "notice", events_size: size });
+    if (explicit) throw error;
+    writeJson(statePath(deps.rootDir, sessionId), { status: "notice", events_size: size, config_hash: fingerprint });
     return { text: `review-workflow could not select a reviewer: ${error.message}` };
   }
   let reviewer;
@@ -114,7 +131,7 @@ export function dispatch(deps, data, explicit) {
     reviewer = selectReviewer(registry, explicit);
   } catch (error) {
     if (explicit) throw error;
-    writeJson(statePath(deps.rootDir, sessionId), { status: "notice", events_size: size });
+    writeJson(statePath(deps.rootDir, sessionId), { status: "notice", events_size: size, config_hash: fingerprint });
     return { text: `review-workflow could not select a reviewer: ${error.message}` };
   }
   if (size === 0) return null;
@@ -136,7 +153,7 @@ export function dispatch(deps, data, explicit) {
   };
   writeJson(join(currentRun, "request.json"), request);
   writeJson(statePath(deps.rootDir, sessionId), { status: "awaiting_result", run_id: runId, reviewer });
-  return { text: coordinatorInstruction(request, registry.reviewers[reviewer].dsh_tool), request };
+  return { text: coordinatorInstruction(request, registry.reviewers[reviewer]), request };
 }
 
 function writeFailureResult(request, message) {
@@ -161,16 +178,23 @@ export function complete(deps, data) {
   const state = readState(deps.rootDir, sessionId);
   if (state.status !== "awaiting_result") return null;
   const currentRun = runDir(deps.rootDir, sessionId, state.run_id);
-  const request = readJson(join(currentRun, "request.json"), {
+  const fallback = {
     run_id: state.run_id,
     reviewer: state.reviewer,
     result_file: join(currentRun, "result.json"),
-  });
-  const result = readJson(request.result_file);
-  let error = null;
-  if (!result) {
+  };
+  const request = readJson(join(currentRun, "request.json"));
+  const validRequest = request
+    && request.run_id === state.run_id
+    && request.reviewer === state.reviewer
+    && typeof request.result_file === "string"
+    && request.result_file.length > 0;
+  const effectiveRequest = validRequest ? request : fallback;
+  let error = validRequest ? null : "request is missing or invalid";
+  const result = validRequest ? readJson(effectiveRequest.result_file) : null;
+  if (validRequest && !result) {
     error = "result is missing or not valid JSON";
-  } else {
+  } else if (validRequest) {
     try {
       validateResult(result, state.run_id, state.reviewer);
     } catch (validationError) {
@@ -178,7 +202,7 @@ export function complete(deps, data) {
     }
   }
   if (error) {
-    writeFailureResult(request, error);
+    writeFailureResult(effectiveRequest, error);
     writeJson(statePath(deps.rootDir, sessionId), { status: "idle", last_run_id: state.run_id, last_status: "failed" });
     return { text: `review-workflow could not accept the reviewer result: ${error}. Report this failure and do not retry automatically.` };
   }

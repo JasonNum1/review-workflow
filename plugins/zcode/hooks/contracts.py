@@ -98,6 +98,8 @@ def validate_registry(data):
         config = _mapping(config, f"reviewer {name}")
         _nonempty(config.get("zcode_agent"), f"{name} zcode_agent")
         _nonempty(config.get("dsh_tool"), f"{name} dsh_tool")
+        if config.get("dsh_adapter") is not None:
+            _nonempty(config["dsh_adapter"], f"{name} dsh_adapter")
     default = registry.get("default_reviewer")
     if default is not None:
         _nonempty(default, "default_reviewer")

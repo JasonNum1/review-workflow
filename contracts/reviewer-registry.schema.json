@@ -12,7 +12,8 @@
         "required": ["zcode_agent", "dsh_tool"],
         "properties": {
           "zcode_agent": { "type": "string", "minLength": 1 },
-          "dsh_tool": { "type": "string", "minLength": 1 }
+          "dsh_tool": { "type": "string", "minLength": 1 },
+          "dsh_adapter": { "type": "string", "minLength": 1 }
         },
         "additionalProperties": false
       }

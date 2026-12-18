@@ -89,6 +89,7 @@ export function validateRegistry(data) {
     mapping(config, `reviewer ${name}`);
     nonempty(config.zcode_agent, `${name} zcode_agent`);
     nonempty(config.dsh_tool, `${name} dsh_tool`);
+    if (config.dsh_adapter != null) nonempty(config.dsh_adapter, `${name} dsh_adapter`);
   }
   const defaultReviewer = registry.default_reviewer;
   if (defaultReviewer != null) {

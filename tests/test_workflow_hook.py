@@ -268,6 +268,62 @@ class WorkflowHookTestCase(unittest.TestCase):
             mark = json.load(handle)
         self.assertEqual(mark["files"], [os.path.realpath(os.path.join(self.workspace, "src/new.py"))])
 
+    def test_notice_recovers_on_config_fix_and_explicit_retry(self):
+        self.write_config(
+            {
+                "reviewers": {
+                    "alpha": {"zcode_agent": "alpha-agent", "dsh_tool": "alpha_tool"},
+                    "beta": {"zcode_agent": "beta-agent", "dsh_tool": "beta_tool"},
+                }
+            }
+        )
+        self.collect(session="sess-config")
+        self.assertIn("default_reviewer", self.stop("sess-config")["reason"])
+        self.write_config(
+            {
+                "default_reviewer": "alpha",
+                "reviewers": {
+                    "alpha": {"zcode_agent": "alpha-agent", "dsh_tool": "alpha_tool"},
+                    "beta": {"zcode_agent": "beta-agent", "dsh_tool": "beta_tool"},
+                },
+            }
+        )
+        recovered = self.stop("sess-config")
+        self.assertIn('subagent_type="alpha-agent"', recovered["reason"])
+
+        self.write_config(
+            {
+                "default_reviewer": "alpha",
+                "reviewers": {
+                    "alpha": {"zcode_agent": "alpha-agent", "dsh_tool": "alpha_tool"},
+                    "beta": {"zcode_agent": "beta-agent", "dsh_tool": "beta_tool"},
+                },
+            }
+        )
+        self.collect(session="sess-retry")
+        self.call("dispatch", {"session_id": "sess-retry", "cwd": self.workspace, "reviewer": "missing"})
+        retry = self.call("dispatch", {"session_id": "sess-retry", "cwd": self.workspace, "reviewer": "beta"})
+        self.assertIn('subagent_type="beta-agent"', json.loads(retry.stdout)["reason"])
+
+    def test_malformed_request_fails_closed_to_idle(self):
+        self.collect()
+        _, request = self.dispatch_and_mark()
+        with open(self.request_path(request), "w", encoding="utf-8") as handle:
+            json.dump({"run_id": request["run_id"]}, handle)
+        decision = self.stop(active=True)
+        self.assertIsNotNone(decision)
+        self.assertEqual(self.read_state()["status"], "idle")
+        self.assertEqual(self.read_state()["last_status"], "failed")
+
+    def test_coordinator_uses_absolute_failure_command_and_empty_mark_shortcut(self):
+        self.collect()
+        decision = self.stop()
+        reason = decision["reason"]
+        self.assertIn(f'python3 "{HOOK}" fail', reason)
+        self.assertNotIn("${CLAUDE_PLUGIN_ROOT}", reason)
+        self.assertIn("mark.files", reason)
+        self.assertIn("mark.repositories", reason)
+
     def test_stop_hook_registers_generic_workflow(self):
         with open(os.path.join(HOOKS_DIR, "hooks.json"), encoding="utf-8") as handle:
             hooks = json.load(handle)
